@@ -28,7 +28,8 @@
 		"clean": "rm -rf dist tsconfig.tsbuildinfo",
 		"lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --ignore-path .gitignore",
 		"lint:fix": "npm run lint --fix",
-		"prepack": "npm run lint && npm run clean && npm run build"
+		"prepack": "npm run lint && npm run clean && npm run build",
+		"test": "npm run build && npm run -w tests/projectA build && node --test tests/rewrite.test.mjs tests/build-output.test.mjs"
 	},
 	"dependencies": {
 		"magic-string": "^0.30.10"
@@ -39,6 +40,7 @@
 		"@types/node": "^22.12.0",
 		"@typescript-eslint/eslint-plugin": "^6.13.2",
 		"@typescript-eslint/parser": "^6.13.2",
+		"acorn": "^8.19.0",
 		"eslint": "^8.57.0",
 		"eslint-config-wikimedia": "^0.26.0",
 		"nodemon": "^3.0.2",

@@ -9,18 +9,33 @@
 		<CdxButton
 			action="progressive"
 			weight="primary"
-			@click="counter++">
-			<!-- Click me! Count: {{ counter }} -->
-			{{ $i18n( "testscript-clickme", counter ) }}
+			@click="store.increment()">
+			<!-- Click me! Count: {{ store.count }} -->
+			{{ $i18n( "testscript-clickme", store.count ) }}
 		</CdxButton>
+		<CdxButton @click="openPanel">
+			Open the lazy panel
+		</CdxButton>
+		<LazyPanel v-if="panelOpen"></LazyPanel>
 	</div>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue';
+import { defineAsyncComponent, ref } from 'vue';
 import { CdxButton } from '@wikimedia/codex';
+import { useCounterStore } from './stores/counter';
+import { sharedState } from './shared';
 
-const counter = ref( 0 );
+// Built as a separate chunk with its own CSS, loaded on first use.
+const LazyPanel = defineAsyncComponent( () => import( './LazyPanel.vue' ) );
+
+const store = useCounterStore();
+const panelOpen = ref( false );
+
+function openPanel(): void {
+	panelOpen.value = true;
+	sharedState.panelOpens++;
+}
 </script>
 
 <style scoped>

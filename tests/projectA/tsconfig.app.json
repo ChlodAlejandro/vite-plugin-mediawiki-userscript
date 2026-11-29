@@ -3,8 +3,7 @@
 	"include": [
 		"env.d.ts",
 		"src/**/*",
-		"src/**/*.vue",
-		"userscript.js"
+		"src/**/*.vue"
 	],
 	"exclude": [
 		"src/**/__tests__/*"
@@ -17,9 +16,8 @@
 				"./src/*"
 			]
 		},
-		"typeRoots": [
-			"./node_modules/@types",
-			"./node_modules/types-mediawiki"
+		"types": [
+			"types-mediawiki"
 		]
 	}
 }
