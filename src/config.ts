@@ -1,7 +1,7 @@
 export interface PluginOptions {
 	/**
-	 * Name of this userscript. The entry chunk is emitted as
-	 * `<name>-[hash].js`.
+	 * Name of this userscript. The generated loader is emitted as `<name>.js`,
+	 * and the entry chunk as `<name>-[hash].js`.
 	 */
 	name: string;
 
@@ -11,16 +11,16 @@ export interface PluginOptions {
 	entry: string;
 
 	/**
-	 * Userscript template. The userscript will be wrapped by this template.
+	 * Loader template. The generated loader will be wrapped by this template.
 	 * Special substrings in the string will be replaced with the appropriate values:
 	 *
-	 * - `'script'`: The userscript code.
+	 * - `'script';`: The loader code. Must appear exactly once, on its own line.
 	 * - `'modules'`: A JSON array of ResourceLoader modules required by the userscript.
-	 * - `'header'`: The userscript header, if any.
-	 * - `'footer'`: The userscript footer, if any.
+	 * - `'header';`: The userscript header, if any.
+	 * - `'footer';`: The userscript footer, if any.
 	 *
-	 * Ensure that the function in which 'script' can be found has `require`
-	 * defined. This will be used to import modules during runtime.
+	 * The loader code is a dynamic `import()` of the entry chunk. It does not
+	 * need to run inside `mw.loader.using()`.
 	 */
 	template?: string;
 
@@ -69,10 +69,14 @@ export interface PluginOptions {
 	resourceLoaderDebugCookieAge?: number;
 
 	/**
-	 * Specify the base URL that the build output will be served from.
+	 * Absolute URL that the build output (`build.outDir`) will be served from.
+	 * The generated loader imports the entry chunk from this URL. A trailing
+	 * slash is added if missing.
+	 *
+	 * Required for `vite build`. The dev server doesn't use it.
 	 *
 	 * @example baseUrl: 'https://example.com/'
-	 * @example baseUrl: process.env.COMMIT ? `https://production.com/${process.env.COMMIT}/` : 'http://localhost:8080/'
+	 * @example baseUrl: `https://tools-static.wmflabs.org/my-tool/builds/${process.env.CI_COMMIT_SHA}/`
 	 */
 	baseUrl?: string;
 }

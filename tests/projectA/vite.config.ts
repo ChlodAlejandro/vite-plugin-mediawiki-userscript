@@ -12,6 +12,9 @@ export default defineConfig( {
 			name: 'plugin-test',
 			entry: './src/main.ts',
 			using: [ 'vue', '@wikimedia/codex' ],
+			// `vite preview` serves the build here.
+			baseUrl: 'http://localhost:4173/',
+			integrity: true,
 			resourceLoaderDebugCookieAge: 60
 		} ),
 		vue(),
@@ -21,6 +24,9 @@ export default defineConfig( {
 		alias: {
 			'@': fileURLToPath( new URL( './src', import.meta.url ) )
 		}
+	},
+	build: {
+		sourcemap: true
 	},
 	server: {
 		hmr: true,
