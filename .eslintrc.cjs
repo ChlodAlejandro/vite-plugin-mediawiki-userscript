@@ -18,6 +18,8 @@ module.exports = {
 	},
 	rules: {
 		'@typescript-eslint/no-explicit-any': 'off',
+		// The base rule flags parameter names in function types.
+		'no-unused-vars': 'off',
 		'@typescript-eslint/ban-types': 'off',
 		'jsdoc/require-returns-type': 'off',
 		'jsdoc/require-param-type': 'off'

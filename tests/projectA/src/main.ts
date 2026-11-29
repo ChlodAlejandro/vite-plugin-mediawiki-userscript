@@ -1,4 +1,5 @@
 import { createMwApp } from 'vue';
+import { createPinia } from 'pinia';
 import App from './App.vue';
 
 mw.messages.set( {
@@ -13,4 +14,4 @@ if ( !document.getElementById( 'app' ) ) {
 		?.insertAdjacentElement( 'beforebegin', appMount );
 }
 
-createMwApp( App ).mount( '#app' );
+createMwApp( App ).use( createPinia() ).mount( '#app' );

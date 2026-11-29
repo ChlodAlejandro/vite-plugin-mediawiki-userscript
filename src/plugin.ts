@@ -1,277 +1,364 @@
-import { Plugin } from 'vite';
-import cssInjectedByJsPlugin from 'vite-plugin-css-injected-by-js';
+import { dirname, isAbsolute, posix, relative, resolve } from 'node:path';
 import MagicString from 'magic-string';
+import { normalizePath, Plugin, Rolldown } from 'vite';
 import { PluginOptions } from './config.js';
-import { warn } from './warn.js';
+import { checkBundle } from './guards.js';
+import { renderLoader } from './loader.js';
 import { wrap } from './wrap.js';
+import { warn } from './warn.js';
+import {
+	createModuleMatcher,
+	moduleSpecifiers,
+	VIRTUAL_PREFIX,
+	virtualModuleCode
+} from './modules.js';
+import { rewriteModuleImports } from './rewrite.js';
 
-const EXTERN_PREFIX = '\0mw-userscript:';
-const IMPORT_REGEX =
-	/import ({[^}]+}) from "\/@id\/__x00__mw-userscript:[^"]+";?/dg;
-const AS_REGEX = / as /dg;
-const DYNAMIC_IMPORT_CJS_REGEX = /import\(.+?\.(c)js["']\s?\)/dg;
-export default function mediawikiUserscript( options: PluginOptions ): Plugin {
-	const externals = Array.from( options.using ?? [] );
-	if ( externals.includes( 'vue' ) ) {
-		externals.push( '@vue' );
+function escapeRegExp( string: string ): string {
+	return string.replace( /[.*+?^${}()|[\]\\/]/g, '\\$&' );
+}
+
+/**
+ * Find the chunk built from the userscript entry.
+ *
+ * @param chunks All chunks in the bundle
+ * @param entryId Normalised, absolute path of the entry module
+ * @return The entry chunk, or an error message
+ */
+function findEntryChunk<T extends Rolldown.RenderedChunk | Rolldown.OutputChunk>(
+	chunks: T[],
+	entryId: string
+): T | string {
+	const entries = chunks.filter( ( chunk ) => chunk.isEntry );
+	const match = entries.find(
+		( chunk ) => chunk.facadeModuleId && normalizePath( chunk.facadeModuleId ) === entryId
+	);
+	if ( match ) {
+		return match;
 	}
-
-	const cssPlugin = cssInjectedByJsPlugin( {
-		injectCode: ( cssCode ) => {
-			return `mw.util.addCSS(${cssCode});`;
-		},
-		relativeCSSInjection: true,
-		topExecutionPriority: false
-	} );
-
-	type ObjectHook<T, O = {}> =
-		| T
-		| ( { handler: T; order?: 'pre' | 'post' | null } & O );
-
-	function getHook<T>( hook: ObjectHook<T> ): T {
-		return ( hook as any ).handler ?? hook;
+	if ( entries.length === 1 ) {
+		return entries[ 0 ];
 	}
+	return entries.length === 0 ?
+		'The bundle has no entry chunk.' :
+		`The bundle has ${entries.length} entry chunks, and none of them is built from ${entryId}.`;
+}
 
-	const importers = new Set<string>();
+/**
+ * Collect the file names of the entry chunk and of every chunk that it imports
+ * statically, directly or not. These chunks run when the userscript starts.
+ *
+ * @param entryFileName File name of the entry chunk
+ * @param chunks All chunks, by file name
+ * @return Chunk file names
+ */
+function staticChunks(
+	entryFileName: string,
+	chunks: Record<string, { imports: string[] } | { type: 'asset' }>
+): Set<string> {
+	const seen = new Set<string>();
+	const visit = ( fileName: string ) => {
+		if ( seen.has( fileName ) ) {
+			return;
+		}
+		seen.add( fileName );
+		const chunk = chunks[ fileName ];
+		for ( const imported of chunk && 'imports' in chunk ? chunk.imports : [] ) {
+			visit( imported );
+		}
+	};
+	visit( entryFileName );
+	return seen;
+}
+
+export default function mediawikiUserscript( options: PluginOptions ): Plugin[] {
+	const using = Array.from( options.using ?? [] );
+	const matchModule = createModuleMatcher( using );
+	const isModule = ( source: string ) => matchModule( source ) !== undefined;
+	const specifiers = moduleSpecifiers( using );
+	// Cheap pre-check for the import rewrite: a quoted specifier of a ResourceLoader module.
+	const specifierRegex = specifiers.length > 0 ?
+		// eslint-disable-next-line security/detect-non-literal-regexp -- specifiers are escaped
+		new RegExp( `(["'\`])(?:${specifiers.map( escapeRegExp ).join( '|' )})\\1` ) :
+		/(?!)/;
+
+	let serve = false;
+	let root = process.cwd();
 
 	// ensure trailing slash
-	options.baseUrl = options.baseUrl ? options.baseUrl.replace( /\/?$/, '/' ) : '';
+	const baseUrl = options.baseUrl?.replace( /\/?$/, '/' );
 
-	return {
+	const mainPlugin: Plugin = {
 		enforce: 'pre',
 		name: 'mediawiki-userscript',
 		config( config, env ) {
 			config.build ??= {};
-			config.build.rollupOptions ??= {};
+			const build = config.build;
+			// `rollupOptions` is a deprecated alias of `rolldownOptions`.
+			build.rolldownOptions ??= build.rollupOptions ?? {};
+			const rolldownOptions = build.rolldownOptions;
 
-			// Insert externals
-			if ( Array.isArray( config.build.rollupOptions.external ) ) {
-				config.build.rollupOptions.external = [
-					...( config.build.rollupOptions.external ?? [] ),
-					...externals
-				];
-			} else if (
-				config.build.rollupOptions.external instanceof Function
-			) {
-				config.build.rollupOptions.external = (
-					source: string,
-					importer: string | undefined,
-					isResolved: boolean
-				) => {
-					return (
-						( config.build.rollupOptions.external as Function )(
-							source,
-							importer,
-							isResolved
-						) || externals.includes( source )
-					);
-				};
-			} else if ( config.build.rollupOptions.external ) {
-				config.build.rollupOptions.external = [
-					config.build.rollupOptions.external,
-					...externals
-				];
-			} else {
-				config.build.rollupOptions.external = externals;
-			}
-
-			if ( options.esmChunks ) {
-				config.build.rollupOptions.output = {
-					...config.build.rollupOptions.output,
-
-					chunkFileNames: '[name].js',
-					minifyInternalExports: false
-				};
-			}
-
-			config.build.target ??= 'es6';
-			config.build.cssCodeSplit ??= true;
-
-			if ( config.build.lib !== undefined && !options.ignoreBuildOptions ) {
+			if ( build.lib && !options.ignoreBuildOptions ) {
 				warn(
-					'config.lib already set. Not touching it! Set `ignoreBuildOptions` to `true` to remove this warning.'
+					'build.lib is set, but library mode is not supported by vite-plugin-mediawiki-userscript. ' +
+					'Set `ignoreBuildOptions` to `true` to remove this warning.'
 				);
-			} else if ( !config.build.lib ) {
-				config.optimizeDeps ??= {};
-				const optimizeDepsEntries = config.optimizeDeps.entries?.[ 0 ];
-
-				// Set emitted file
-				config.build.lib = {
-					entry: optimizeDepsEntries ?? options.entry,
-					name: options.name,
-					fileName: options.name,
-					formats: [ 'cjs' ]
-				};
-
-				if ( options.esmChunks ) {
-					config.build.lib.formats.push( 'es' );
-				}
-
-				if ( !optimizeDepsEntries ) {
-					// Indicate this as the entrypoint of our script
-					config.optimizeDeps.entries = [ options.entry ];
-				}
-				config.optimizeDeps.exclude = Array.isArray(
-					config.optimizeDeps.exclude
-				) ?
-					[ ...config.optimizeDeps.exclude, ...externals ] :
-					externals;
 			}
 
-			getHook( cssPlugin.config ).call( this, config, env );
+			if ( rolldownOptions.input !== undefined ) {
+				if ( !options.ignoreBuildOptions ) {
+					warn(
+						'build.rolldownOptions.input already set. Not touching it! ' +
+						'Set `ignoreBuildOptions` to `true` to remove this warning.'
+					);
+				}
+			} else {
+				// Naming the input after the userscript names the entry chunk `<name>-[hash].js`.
+				rolldownOptions.input = { [ options.name ]: options.entry };
+			}
+
+			if ( Array.isArray( rolldownOptions.output ) ) {
+				if ( !options.ignoreBuildOptions ) {
+					warn(
+						'build.rolldownOptions.output is an array. Not touching it! ' +
+						'Set `ignoreBuildOptions` to `true` to remove this warning.'
+					);
+				}
+			} else {
+				rolldownOptions.output ??= {};
+				rolldownOptions.output.format ??= 'es';
+				rolldownOptions.output.entryFileNames ??= '[name]-[hash].js';
+				rolldownOptions.output.chunkFileNames ??= '[name]-[hash].js';
+			}
+
+			build.cssCodeSplit ??= true;
+
+			if ( env.command === 'build' ) {
+				// Resolve asset and preload URLs relative to the chunk that uses them, so that
+				// the build works from wherever it is served.
+				config.base ??= './';
+			}
+
+			config.optimizeDeps ??= {};
+			// No index.html: tell the dependency scanner where the script starts.
+			config.optimizeDeps.entries ??= [ options.entry ];
+			// ResourceLoader modules must not be pre-bundled from node_modules.
+			config.optimizeDeps.exclude = [
+				...( config.optimizeDeps.exclude ?? [] ),
+				...specifiers
+			];
 		},
 		configResolved( config ) {
-			getHook( cssPlugin.configResolved ).call( this, config );
-		},
-		resolveId( source, importer ) {
-			if ( externals.includes( source ) ) {
-				importers.add( importer );
-				return EXTERN_PREFIX + source;
+			serve = config.command === 'serve';
+			root = config.root;
+
+			if ( config.command === 'build' ) {
+				if ( !baseUrl ) {
+					throw new Error(
+						'[vite-plugin-mediawiki-userscript] The `baseUrl` option is required for builds. ' +
+						'Set it to the absolute URL that the build output will be served from.'
+					);
+				}
+				if ( !/^https?:\/\//.test( baseUrl ) && !baseUrl.startsWith( '//' ) ) {
+					throw new Error(
+						`[vite-plugin-mediawiki-userscript] \`baseUrl\` must be an absolute URL, got ${JSON.stringify( baseUrl )}.`
+					);
+				}
 			}
 		},
-		load( id ) {
-			if ( id.startsWith( EXTERN_PREFIX ) ) {
-				const name = id.slice( EXTERN_PREFIX.length );
+		configureServer( server ) {
+			const loaderPath = `${server.config.base}${options.name}.js`;
 
-				let code = '';
-				if ( options.resourceLoaderDebugCookieAge ) {
-					code += `document.cookie = "resourceLoaderDebug=2;max-age=${options.resourceLoaderDebugCookieAge}"\n`;
-				}
-				code += `const __mw_module = (await mw.loader.using(${JSON.stringify( name )}))(${JSON.stringify( name )});\n`;
-				code += 'export default __mw_module;\n';
-				if ( name === 'vue' ) {
-					code +=
-						'if (typeof __VUE_HMR_RUNTIME__ !== "object") {\n' +
-						'console.error("[vite-mw-userscript] ResourceLoader debug mode is not enabled. Without it, ' +
-						'RL will load the production version of Vue. Debug mode Vue is required for HMR to work.\\n\\n';
-
-					if ( options.resourceLoaderDebugCookieAge ) {
-						code += `\`resourceLoaderDebugCookieAge\` is set to \`${options.resourceLoaderDebugCookieAge}\`, but Vue was loaded without it. Try reloading the page.`;
-					} else {
-						code +=
-							'Add `?debug=2` to your URL or set a cookie `resourceLoaderDebug=2` to enable it. More information: ' +
-							'https://www.mediawiki.org/wiki/ResourceLoader/Architecture#Debug_mode';
-					}
-					code += '");\n';
-					code += '}\n';
-				}
-
-				return code;
-			}
-		},
-		transform: {
-			order: 'post',
-			handler( code, id ) {
-				if ( !importers.has( id ) ) {
+			// Serve a loader of the same shape as the build's, which imports the Vite client and
+			// the entry from the dev server.
+			server.middlewares.use( ( req, res, next ) => {
+				const path = req.url?.replace( /[?#].*$/, '' );
+				if ( path !== loaderPath || ( req.method !== 'GET' && req.method !== 'HEAD' ) ) {
+					next();
 					return;
 				}
 
-				let counter = 0;
-				const s = new MagicString( code );
-				const matches = code.matchAll( IMPORT_REGEX );
-				for ( const match of matches ) {
-					// eslint-disable-next-line no-unused-vars, @typescript-eslint/no-unused-vars
-					const [ [ _, end ], [ clauseStart, clauseEnd ] ] = match.indices;
+				let origin = server.config.server.origin;
+				if ( !origin ) {
+					const header = ( name: string ) => {
+						const value = req.headers[ name ];
+						return ( Array.isArray( value ) ? value[ 0 ] : value )?.split( ',' )[ 0 ].trim();
+					};
+					const protocol = header( 'x-forwarded-proto' ) ??
+						( server.config.server.https ? 'https' : 'http' );
+					origin = `${protocol}://${header( 'x-forwarded-host' ) ?? header( 'host' )}`;
+				}
 
-					// semicolon in case import statement is emitted without one
-					s.appendLeft( end, ';const ' );
-					s.appendLeft( clauseEnd, ` = __mw_module${counter};` );
-					s.appendLeft( clauseStart, `__mw_module${counter}` );
+				const entryPath = resolve( server.config.root, options.entry );
+				const relativeEntry = normalizePath( relative( server.config.root, entryPath ) );
+				const entrySrc = relativeEntry.startsWith( '../' ) || isAbsolute( relativeEntry ) ?
+					`@fs/${normalizePath( entryPath ).replace( /^\//, '' )}` :
+					relativeEntry;
 
-					const clause = s.slice( clauseStart, clauseEnd );
-					const asMatch = clause.matchAll( AS_REGEX );
-					for ( const as of asMatch ) {
-						s.update(
-							clauseStart + as.indices[ 0 ][ 0 ],
-							clauseStart + as.indices[ 0 ][ 1 ],
-							': '
+				const base = `${origin.replace( /\/$/, '' )}${server.config.base}`;
+				const loader = renderLoader( [ `${base}@vite/client`, `${base}${entrySrc}` ] );
+
+				res.statusCode = 200;
+				res.setHeader( 'Content-Type', 'text/javascript; charset=utf-8' );
+				res.setHeader( 'Cache-Control', 'no-cache' );
+				res.end( req.method === 'HEAD' ? undefined : wrap( options, loader ) );
+			} );
+
+			server.httpServer?.once( 'listening', () => {
+				setTimeout( () => {
+					const url = server.resolvedUrls?.local[ 0 ];
+					if ( url ) {
+						server.config.logger.info(
+							`  Userscript dev loader: ${new URL( `${options.name}.js`, url )}`
 						);
 					}
-
-					s.move( clauseStart, clauseEnd, end );
-					counter++;
-				}
+				} );
+			} );
+		},
+		resolveId( source ) {
+			const name = matchModule( source );
+			if ( name !== undefined ) {
+				return VIRTUAL_PREFIX + name;
+			}
+		},
+		load( id ) {
+			if ( id.startsWith( VIRTUAL_PREFIX ) ) {
+				const name = id.slice( VIRTUAL_PREFIX.length );
 				return {
-					code: s.toString(),
-					map: s.generateMap()
+					code: virtualModuleCode( name, serve, options.resourceLoaderDebugCookieAge ),
+					// Rolldown infers the module type from the extension, which a virtual id lacks.
+					moduleType: 'js'
 				};
 			}
 		},
-		async generateBundle( opts, bundle, isWrite ) {
-			await getHook( cssPlugin.generateBundle ).call(
-				this,
-				opts,
-				bundle,
-				isWrite
-			);
-
-			for ( const [ name, file ] of Object.entries( bundle ) ) {
-				if ( file.type === 'chunk' && file.isEntry ) {
-					file.code = wrap( options, file.code );
+		generateBundle: {
+			// Run last, so that the guards see the final output.
+			order: 'post',
+			handler( opts, bundle ) {
+				if ( opts.format !== 'es' ) {
+					this.error(
+						`Output format must be 'es', got '${opts.format}'. ` +
+						'Userscript chunks are loaded as ES modules.'
+					);
 				}
-				if ( options.esmChunks && file.type === 'chunk' ) {
-					if ( ( opts.format === 'cjs' && !file.isEntry ) || ( opts.format === 'es' && file.isEntry ) ) {
-						delete bundle[ name ];
+
+				const problems = checkBundle( bundle, isModule );
+				for ( const warning of problems.warnings ) {
+					this.warn( warning );
+				}
+				if ( problems.errors.length > 0 ) {
+					this.error( problems.errors.join( '\n' ) );
+				}
+
+				const chunks = Object.values( bundle )
+					.filter( ( file ): file is Rolldown.OutputChunk => file.type === 'chunk' );
+				const entry = findEntryChunk(
+					chunks,
+					normalizePath( resolve( root, options.entry ) )
+				);
+				if ( typeof entry === 'string' ) {
+					this.error( entry );
+				}
+
+				// Start loading the ResourceLoader modules that the startup chunks wait for, in
+				// parallel with the module graph. Modules that only lazy chunks use stay on demand.
+				const startupChunks = staticChunks( entry.fileName, bundle );
+				const startupModules = new Set<string>();
+				for ( const chunk of chunks ) {
+					if ( !startupChunks.has( chunk.fileName ) ) {
+						continue;
+					}
+					for ( const id of chunk.moduleIds ) {
+						if ( id.startsWith( VIRTUAL_PREFIX ) ) {
+							startupModules.add( id.slice( VIRTUAL_PREFIX.length ) );
+						}
 					}
 				}
-			}
-		},
+				// In the order of `using`, which aliases such as @vue/runtime-dom don't appear in.
+				const preload = [ ...new Set( using.map( ( name ) => matchModule( name ) ) ) ]
+					.filter(
+						( name ): name is string => name !== undefined && startupModules.has( name )
+					);
 
-		// esm hackery
-		renderDynamicImport() {
-			if ( options.esmChunks ) {
-				return { left: `import(${ JSON.stringify( options.baseUrl ) } + `, right: ')' };
+				const loader = renderLoader( [ `${baseUrl}${entry.fileName}` ], preload );
+
+				const fileName = `${options.name}.js`;
+				if ( bundle[ fileName ] ) {
+					this.error(
+						`Can't emit the loader as ${fileName}: the bundle already has a file with that name.`
+					);
+				}
+				this.emitFile( {
+					type: 'prebuilt-chunk',
+					fileName,
+					code: wrap( options, loader )
+				} );
 			}
-		},
-		renderChunk: ( code, chunk, { format }, { chunks } ) => {
-			if ( format !== 'cjs' || !options.esmChunks ) {
-				return;
+		}
+	};
+
+	// The virtual module of a ResourceLoader module only has a default export, so named and
+	// namespace imports have to become a default import. This runs after other plugins, such
+	// as @vitejs/plugin-vue, have produced JavaScript, and in dev before Vite rewrites
+	// import specifiers to URLs.
+	const importsPlugin: Plugin = {
+		enforce: 'post',
+		name: 'mediawiki-userscript:imports',
+		transform: {
+			filter: { code: specifierRegex },
+			handler( code, id ) {
+				if ( id.startsWith( VIRTUAL_PREFIX ) ) {
+					return;
+				}
+				try {
+					return rewriteModuleImports( code, id, isModule );
+				} catch ( e ) {
+					this.error( e instanceof Error ? e.message : String( e ) );
+				}
 			}
-			if ( chunk.name === 'main' ) {
+		}
+	};
+
+	// Without an HTML page, nothing links the CSS of the chunks that run at startup: the
+	// entry and the chunks it imports statically. Each of them loads its own CSS instead.
+	// Vite's preload helper already loads the CSS of lazily loaded chunks.
+	const cssPlugin: Plugin = {
+		enforce: 'post',
+		name: 'mediawiki-userscript:css',
+		apply: 'build',
+		renderChunk: {
+			// After vite:css-post, which fills in viteMetadata.importedCss.
+			order: 'post',
+			handler( code, chunk, outputOptions, { chunks } ) {
+				const css = [ ...( chunk.viteMetadata?.importedCss ?? [] ) ];
+				if ( css.length === 0 ) {
+					return;
+				}
+				const entry = findEntryChunk(
+					Object.values( chunks ),
+					normalizePath( resolve( root, options.entry ) )
+				);
+				if ( typeof entry === 'string' || !staticChunks( entry.fileName, chunks ).has( chunk.fileName ) ) {
+					return;
+				}
+
+				const chunkDir = dirname( chunk.fileName );
+				const statements = css.map( ( fileName ) => {
+					let path = posix.relative( chunkDir === '.' ? '' : chunkDir, fileName );
+					if ( !path.startsWith( '.' ) ) {
+						path = `./${path}`;
+					}
+					return `mw.loader.load(new URL(${JSON.stringify( path )}, import.meta.url).href, "text/css");`;
+				} );
 				const s = new MagicString( code );
-				const matches = code.matchAll( DYNAMIC_IMPORT_CJS_REGEX );
-				for ( const match of matches ) {
-					// eslint-disable-next-line no-unused-vars, @typescript-eslint/no-unused-vars
-					const [ _, [ start, end ] ] = match.indices;
-					s.remove( start, end );
-				}
-
-				if ( Array.isArray( options.esmUnhoistChunks ) ) {
-					// remove hoisted require( './chunk.xyz.js' )
-					const removeChunks = Object.entries( chunks )
-					// eslint-disable-next-line no-unused-vars, @typescript-eslint/no-unused-vars
-						.filter( ( [ _, c ] ) => options.esmUnhoistChunks.includes( c.name ) )
-						.map( ( [ n ] ) => n );
-
-					for ( const chunkName of removeChunks ) {
-						if ( chunk.importedBindings[ chunkName ].length !== 0 ) {
-							throw new Error( `${chunkName} imports are being used!` );
-						}
-
-						delete chunk.importedBindings[ chunkName ];
-					}
-					chunk.imports = chunk.imports.filter( ( i ) => !removeChunks.includes( i ) );
-
-					const searchStrings = removeChunks.map( c => `require('./${ c }');\n` );
-
-					for ( const searchString of searchStrings ) {
-						let idx = code.indexOf( searchString );
-						if ( idx === -1 ) {
-							throw new Error( `\`${searchString}\` not found!` );
-						}
-
-						while ( idx !== -1 ) {
-							s.remove( idx, idx + searchString.length );
-							idx = code.indexOf( searchString, idx + 1 );
-						}
-					}
-				}
+				s.prepend( `${statements.join( '' )}\n` );
 				return {
 					code: s.toString(),
-					map: s.generateMap()
+					map: outputOptions.sourcemap ? s.generateMap( { hires: 'boundary' } ) : null
 				};
 			}
 		}
-
 	};
+
+	return [ mainPlugin, importsPlugin, cssPlugin ];
 }

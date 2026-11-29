@@ -1,7 +1,5 @@
 'header';
 // <nowiki>
-mw.loader.using( 'modules', function ( require ) {
-	'script';
-} );
+'script';
 // </nowiki>
 'footer';

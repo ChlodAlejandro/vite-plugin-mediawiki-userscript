@@ -1,7 +1,6 @@
 {
 	"include": [
 		"src/**/*",
-		"events.d.ts",
 		"./node_modules/types-mediawiki/**/*",
 	],
 	"compilerOptions": {

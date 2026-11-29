@@ -1,6 +1,7 @@
 export interface PluginOptions {
 	/**
-	 * Name of this userscript. Used for the bundle name.
+	 * Name of this userscript. The generated loader is emitted as `<name>.js`,
+	 * and the entry chunk as `<name>-[hash].js`.
 	 */
 	name: string;
 
@@ -10,16 +11,16 @@ export interface PluginOptions {
 	entry: string;
 
 	/**
-	 * Userscript template. The userscript will be wrapped by this template.
+	 * Loader template. The generated loader will be wrapped by this template.
 	 * Special substrings in the string will be replaced with the appropriate values:
 	 *
-	 * - `'script'`: The userscript code.
+	 * - `'script';`: The loader code. Must appear exactly once, on its own line.
 	 * - `'modules'`: A JSON array of ResourceLoader modules required by the userscript.
-	 * - `'header'`: The userscript header, if any.
-	 * - `'footer'`: The userscript footer, if any.
+	 * - `'header';`: The userscript header, if any.
+	 * - `'footer';`: The userscript footer, if any.
 	 *
-	 * Ensure that the function in which 'script' can be found has `require`
-	 * defined. This will be used to import modules during runtime.
+	 * The loader code is a dynamic `import()` of the entry chunk. It does not
+	 * need to run inside `mw.loader.using()`.
 	 */
 	template?: string;
 
@@ -51,12 +52,9 @@ export interface PluginOptions {
 	using?: string[];
 
 	/**
-	 * By default, this plugin will automatically force the userscript
-	 * to compile as one file. This is achieved by enabling Library
-	 * Mode on Vite. If an existing `build.lib` has been set, however,
-	 * this can cause conflicts. This plugin will not try to override
-	 * the `build.lib` option; but warnings will be sent unless this
-	 * option is set to `true`.
+	 * The plugin sets `build.rolldownOptions.input` to `entry`. If you set
+	 * `build.rolldownOptions.input` yourself, the plugin leaves it alone and
+	 * prints a warning. Set this option to `true` to silence the warning.
 	 */
 	ignoreBuildOptions?: boolean;
 
@@ -71,27 +69,14 @@ export interface PluginOptions {
 	resourceLoaderDebugCookieAge?: number;
 
 	/**
-	 * If set to true, generate chunks as esm instead of commonjs. This also
-	 * preserves dynamic imports even in the main cjs chunk.
+	 * Absolute URL that the build output (`build.outDir`) will be served from.
+	 * The generated loader imports the entry chunk from this URL. A trailing
+	 * slash is added if missing.
 	 *
-	 * @see {@link esmUnhoistChunks}
-	 * @see {@link baseUrl}
-	 */
-	esmChunks?: boolean;
-	/**
-	 * If set to an array of chunk names, any top level require() calls to
-	 * those chunks will be removed. You can use this to prevent rollup from
-	 * trying to require your esm chunks that have top level `import` statements,
-	 * and load the esm chunk yourself with dynamic import.
-	 */
-	esmUnhoistChunks?: string[];
-	/**
-	 * Specify the base URL for importing chunks. For example, a baseUrl of
-	 * `https://example.com/` will cause `import('my-chunk')` to resolve to
-	 * `import('https://example.com/my-chunk-abcdef.js')`.
+	 * Required for `vite build`. The dev server doesn't use it.
 	 *
 	 * @example baseUrl: 'https://example.com/'
-	 * @example baseUrl: process.env.COMMIT ? `https://production.com/${process.env.COMMIT}/` : 'http://localhost:8080/'
+	 * @example baseUrl: `https://tools-static.wmflabs.org/my-tool/builds/${process.env.CI_COMMIT_SHA}/`
 	 */
 	baseUrl?: string;
 }
